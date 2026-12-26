@@ -66,7 +66,7 @@ Reply ONLY with valid JSON, no markdown:
 }
 riskLevel must be "safe", "caution", or "dangerous".`;
 
-    // Try vision model first, fallback to text-only with description
+    // Try vision model first; degrade to a static "unavailable" result on failure.
     try {
       const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
         method: 'POST',
@@ -87,6 +87,9 @@ riskLevel must be "safe", "caution", or "dangerous".`;
             ],
           }],
         }),
+        // Without a timeout this request can hang forever and pin the
+        // /api/identify handler (and the user's spinner) indefinitely.
+        signal: AbortSignal.timeout(45_000),
       });
 
       if (!res.ok) throw new Error(`Vision model ${res.status}`);
@@ -94,43 +97,24 @@ riskLevel must be "safe", "caution", or "dangerous".`;
       const text = data.choices?.[0]?.message?.content || '';
       return this.parseResult(text);
     } catch (err) {
-      console.error('[Vision] Primary model failed, using fallback:', (err as Error).message);
-      // Fallback: text-only model with a descriptive prompt
-      const fallbackRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${OPENROUTER_KEY}`,
-          'Content-Type': 'application/json',
-          'HTTP-Referer': 'https://floraiq.app',
-        },
-        body: JSON.stringify({
-          model: FALLBACK_MODEL,
-          max_tokens: 1200,
-          messages: [{
-            role: 'user',
-            content: `You are a botanist. An image was uploaded for plant identification but the vision model is unavailable.${locationContext}
-
-Please provide a generic tropical plant identification response in JSON format:
-{
-  "scientificName": "Unknown species",
-  "commonNames": { "en": "Unable to identify from image", "${language}": "Image scan required" },
-  "confidence": 0.0,
-  "description": "Vision AI temporarily unavailable. Please try again in a few minutes.",
-  "characteristics": ["Upload a clear photo", "Good lighting helps", "Show leaves clearly"],
-  "careInstructions": { "watering": "Varies by species", "sunlight": "Varies by species", "soil": "Varies by species", "temperature": "Varies by species" },
-  "habitat": "Unknown",
-  "riskLevel": "safe",
-  "imageAnalysis": { "leafShape": "N/A", "color": "N/A", "texture": "N/A", "estimatedHeight": "N/A" },
-  "disease": "none visible",
-  "fertilizer": "Consult local nursery",
-  "soilAdvice": "Varies by plant type"
-}`,
-          }],
-        }),
-      });
-      const fallbackData = await fallbackRes.json() as any;
-      const text = fallbackData.choices?.[0]?.message?.content || '{}';
-      return this.parseResult(text);
+      console.error('[Vision] Primary model failed, returning degraded result:', (err as Error).message);
+      // The previous fallback asked a TEXT model to invent an identification for
+      // an image it cannot see — that is hallucination by design, costs a second
+      // model call, and can itself fail. A static degraded payload is correct here.
+      return {
+        scientificName: 'Unknown species',
+        commonNames: { en: 'Unable to identify from image', [language]: 'Unable to identify from image' },
+        confidence: 0,
+        description: 'Vision AI temporarily unavailable. Please try again in a few minutes.',
+        characteristics: ['Upload a clear photo', 'Good lighting helps', 'Show leaves clearly'],
+        careInstructions: { watering: 'Varies by species', sunlight: 'Varies by species', soil: 'Varies by species', temperature: 'Varies by species' },
+        habitat: 'Unknown',
+        riskLevel: 'safe',
+        imageAnalysis: { leafShape: 'N/A', color: 'N/A', texture: 'N/A', estimatedHeight: 'N/A' },
+        disease: 'none visible',
+        fertilizer: 'Consult local nursery',
+        soilAdvice: 'Varies by plant type',
+      };
     }
   }
 
@@ -139,15 +123,23 @@ Please provide a generic tropical plant identification response in JSON format:
       const jsonMatch = text.match(/\{[\s\S]*\}/);
       if (!jsonMatch) throw new Error('No JSON');
       const p = JSON.parse(jsonMatch[0]);
+      // `p.confidence || 0.5` silently turned a legitimate confidence of 0
+      // into 0.5; clamp to [0, 1] instead of trusting the model blindly.
+      const confidence =
+        typeof p.confidence === 'number' && isFinite(p.confidence)
+          ? Math.min(1, Math.max(0, p.confidence))
+          : 0.5;
+      const riskLevel: PlantIdentificationResult['riskLevel'] =
+        p.riskLevel === 'caution' || p.riskLevel === 'dangerous' ? p.riskLevel : 'safe';
       return {
         scientificName: p.scientificName || 'Unknown species',
         commonNames: p.commonNames || { en: 'Unknown' },
-        confidence: p.confidence || 0.5,
+        confidence,
         description: p.description || '',
-        characteristics: p.characteristics || [],
+        characteristics: Array.isArray(p.characteristics) ? p.characteristics : [],
         careInstructions: p.careInstructions || {},
         habitat: p.habitat || 'Unknown',
-        riskLevel: p.riskLevel || 'safe',
+        riskLevel,
         imageAnalysis: p.imageAnalysis || { leafShape: 'N/A', color: 'N/A', texture: 'N/A', estimatedHeight: 'N/A' },
         disease: p.disease,
         fertilizer: p.fertilizer,

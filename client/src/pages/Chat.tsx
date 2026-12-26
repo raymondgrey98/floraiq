@@ -16,6 +16,10 @@ export default function Chat({ identification }: ChatProps) {
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
+  // Server-issued session id; "new" tells POST /api/chat to create one.
+  // Without threading it back, every message spawned a fresh DB session
+  // and the assistant never saw prior context.
+  const [sessionId, setSessionId] = useState<string>('new')
   const messagesEndRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -50,23 +54,32 @@ export default function Chat({ identification }: ChatProps) {
     setLoading(true)
 
     try {
+      // The API contract is { message, sessionId } → { reply, sessionId }.
+      // Server-side history is DB-backed, so the identification context is
+      // folded into the first message of a new session.
+      const contextPrefix =
+        sessionId === 'new' && identification?.scientificName
+          ? `(Context: the user just identified ${identification.scientificName}` +
+            `${identification.commonNames?.en ? ` — ${identification.commonNames.en}` : ''}.) `
+          : ''
+
       const response = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          message: input,
-          context: identification,
-          history: messages
+          message: contextPrefix + input,
+          sessionId
         })
       })
 
       if (!response.ok) throw new Error('Chat failed')
 
       const data = await response.json()
+      if (data.sessionId) setSessionId(data.sessionId)
       const assistantMessage: Message = {
         id: Date.now().toString(),
         role: 'assistant',
-        content: data.response,
+        content: data.reply,
         timestamp: new Date()
       }
       setMessages(prev => [...prev, assistantMessage])

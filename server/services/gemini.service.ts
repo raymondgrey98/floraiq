@@ -102,6 +102,18 @@ export class GeminiService {
     return { reply, sessionId: resolvedSessionId };
   }
 
+  // ── Public: plain text generation (no image) ────────────────────────────────
+  // Used by DiseaseService for treatment advice. Routing text prompts through
+  // vision() with an empty inline_data payload is rejected by the Gemini API.
+
+  async generateText(prompt: string, systemInstruction?: string): Promise<string> {
+    const messages: ChatMessage[] = [{ role: "user", content: prompt }];
+    if (systemInstruction) {
+      messages.unshift({ role: "user", content: `[Instructions] ${systemInstruction}` });
+    }
+    return this.callGeminiChat(messages);
+  }
+
   // ── Public: vision (plant identification) ──────────────────────────────────
 
   async vision(payload: GeminiVisionPayload): Promise<GeminiVisionResult> {
@@ -274,14 +286,16 @@ export class GeminiService {
       return data.id as string;
     }
 
-    // Verify session exists and belongs to this user
+    // Verify session exists AND belongs to this user. Checking existence alone
+    // lets any caller resume any other user's session by supplying its id.
     const { data, error } = await this.supabase
       .from("chat_sessions")
-      .select("id")
+      .select("id, user_id")
       .eq("id", sessionId)
       .maybeSingle();
 
     if (error || !data) throw new SessionNotFoundError(sessionId);
+    if ((data.user_id ?? null) !== (userId ?? null)) throw new SessionNotFoundError(sessionId);
 
     return sessionId;
   }
@@ -289,11 +303,14 @@ export class GeminiService {
   private async fetchHistory(sessionId: string, _userId: string | null): Promise<ChatMessage[]> {
     if (!this.supabase || sessionId.startsWith("ephemeral_")) return [];
 
+    // Fetch the MOST RECENT window: descending + limit, then reverse back to
+    // chronological order. Ascending + limit returns the oldest N messages,
+    // which freezes the model's context at the start of long conversations.
     const { data, error } = await this.supabase
       .from("chat_messages")
       .select("role, content")
       .eq("session_id", sessionId)
-      .order("created_at", { ascending: true })
+      .order("created_at", { ascending: false })
       .limit(HISTORY_WINDOW);
 
     if (error) {
@@ -301,7 +318,7 @@ export class GeminiService {
       return [];
     }
 
-    return (data ?? []) as ChatMessage[];
+    return ((data ?? []) as ChatMessage[]).reverse();
   }
 
   private async persistMessages(

@@ -7,7 +7,6 @@ interface CameraProps {
 }
 
 export default function Camera({ onIdentify }: CameraProps) {
-  const [stream, setStream] = useState<MediaStream | null>(null)
   const [capturedImage, setCapturedImage] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [result, setResult] = useState<any>(null)
@@ -15,13 +14,16 @@ export default function Camera({ onIdentify }: CameraProps) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  // Ref, not state: the unmount cleanup below runs with the closure from the
+  // first render, where a `stream` state variable would still be null — the
+  // camera would never be released.
+  const streamRef = useRef<MediaStream | null>(null)
 
   useEffect(() => {
     startCamera()
     return () => {
-      if (stream) {
-        stream.getTracks().forEach(track => track.stop())
-      }
+      streamRef.current?.getTracks().forEach(track => track.stop())
+      streamRef.current = null
     }
   }, [])
 
@@ -30,7 +32,7 @@ export default function Camera({ onIdentify }: CameraProps) {
       const mediaStream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'environment' }
       })
-      setStream(mediaStream)
+      streamRef.current = mediaStream
       if (videoRef.current) {
         videoRef.current.srcObject = mediaStream
       }
@@ -71,10 +73,16 @@ export default function Camera({ onIdentify }: CameraProps) {
     setLoading(true)
     setError(null)
     try {
-      const response = await fetch('/api/identify', {
+      // The server parses this endpoint with multer (multipart/form-data,
+      // field name "image"). Sending JSON here always produced
+      // 400 "No image file provided".
+      const blob = await (await fetch(imageData)).blob()
+      const formData = new FormData()
+      formData.append('image', blob, 'capture.jpg')
+
+      const response = await fetch('/api/identify?lang=en', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ image: imageData })
+        body: formData
       })
 
       if (!response.ok) throw new Error('Identification failed')

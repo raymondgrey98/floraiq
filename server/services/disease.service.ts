@@ -178,14 +178,13 @@ export class DiseaseService {
     ].join(" ");
 
     try {
-      const result = await geminiService.vision({
-        base64Image: "", // text-only call
-        mimeType:    "text/plain",
+      // vision() with an empty base64 image and text/plain mime type is an
+      // invalid Gemini request (HTTP 400) — advice silently fell back every
+      // time. generateText() is the correct text-only path.
+      return await geminiService.generateText(
         prompt,
-        systemInstruction:
-          "You are a global plant pathologist. Provide concise, actionable treatment advice. Mention both organic and conventional options.",
-      });
-      return result.text;
+        "You are a global plant pathologist. Provide concise, actionable treatment advice. Mention both organic and conventional options.",
+      );
     } catch (err) {
       if (err instanceof GeminiServiceError) {
         console.warn("[DiseaseService] Could not fetch treatment advice:", err.message);

@@ -29,17 +29,46 @@ const supabaseAdmin = (() => {
   return createClient(url, secret);
 })();
 
+// ── Rate limiting (in-memory, per IP) ─────────────────────────────────────────
+
+const RATE_LIMIT = 60;          // requests
+const RATE_WINDOW_MS = 60_000;  // per minute per IP
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+router.use((req: Request, res: Response, next: NextFunction) => {
+  const ip = req.ip || req.socket.remoteAddress || "unknown";
+  const now = Date.now();
+  const bucket = rateBuckets.get(ip);
+  if (!bucket || now > bucket.resetAt) {
+    rateBuckets.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    next();
+    return;
+  }
+  bucket.count += 1;
+  if (bucket.count > RATE_LIMIT) {
+    res.status(429).json({ error: "Too many requests — try again in a minute" });
+    return;
+  }
+  next();
+});
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, b] of rateBuckets) if (now > b.resetAt) rateBuckets.delete(ip);
+}, RATE_WINDOW_MS).unref();
+
 // ── Utility ───────────────────────────────────────────────────────────────────
 
-function extractUserId(req: Request): string | null {
-  // Extract from Authorization header: "Bearer <supabase_access_token>"
+async function extractUserId(req: Request): Promise<string | null> {
+  // Verify the Supabase access token ("Bearer <token>") against Supabase Auth.
+  // The token signature MUST be verified server-side — decoding the JWT payload
+  // without verification lets anyone impersonate any user_id.
   const auth = req.headers.authorization;
-  if (!auth?.startsWith("Bearer ")) return null;
+  if (!auth?.startsWith("Bearer ") || !supabaseAdmin) return null;
   try {
-    const payload = JSON.parse(
-      Buffer.from(auth.slice(7).split(".")[1], "base64").toString("utf8"),
-    );
-    return payload.sub ?? null;
+    const { data, error } = await supabaseAdmin.auth.getUser(auth.slice(7));
+    if (error || !data?.user) return null;
+    return data.user.id;
   } catch {
     return null;
   }
@@ -74,29 +103,32 @@ router.post("/identify", upload.single("image"), async (req: Request, res: Respo
       location,
     });
 
-    // Enrich with GBIF taxonomy (non-blocking)
+    // Enrich with GBIF taxonomy (awaited — bounded by a 4 s timeout).
+    // This must complete BEFORE res.json(result), otherwise the gbif field
+    // is attached after the response has already been serialized and sent.
     if (result.scientificName && result.scientificName !== "Unknown species") {
-      fetch(
-        `https://api.gbif.org/v1/species/match?name=${encodeURIComponent(result.scientificName)}`,
-        { signal: AbortSignal.timeout(4000) },
-      )
-        .then(r => r.json())
-        .then((g: any) => {
-          if (g.matchType !== "NONE") {
-            (result as any).gbif = {
-              usageKey: g.usageKey,
-              kingdom:  g.kingdom,
-              family:   g.family,
-              confidence: g.confidence,
-              status:   g.status,
-            };
-          }
-        })
-        .catch(() => {}); // GBIF enrichment is optional
+      try {
+        const r = await fetch(
+          `https://api.gbif.org/v1/species/match?name=${encodeURIComponent(result.scientificName)}`,
+          { signal: AbortSignal.timeout(4000) },
+        );
+        const g = await r.json() as any;
+        if (g.matchType !== "NONE") {
+          (result as any).gbif = {
+            usageKey: g.usageKey,
+            kingdom:  g.kingdom,
+            family:   g.family,
+            confidence: g.confidence,
+            status:   g.status,
+          };
+        }
+      } catch {
+        // GBIF enrichment is optional
+      }
     }
 
     // Persist observation to Supabase (non-blocking)
-    const userId = extractUserId(req);
+    const userId = await extractUserId(req);
     if (supabaseAdmin) {
       supabaseAdmin.from("observations").insert({
         user_id:        userId,
@@ -189,7 +221,7 @@ router.post("/chat", async (req: Request, res: Response) => {
       return;
     }
 
-    const userId = extractUserId(req);
+    const userId = await extractUserId(req);
 
     const result = await geminiService.chat({
       sessionId,
@@ -216,7 +248,7 @@ router.post("/chat", async (req: Request, res: Response) => {
 // List all chat sessions for the authenticated user
 
 router.get("/chat/sessions", async (req: Request, res: Response) => {
-  const userId = extractUserId(req);
+  const userId = await extractUserId(req);
   if (!userId) { res.status(401).json({ error: "Authentication required" }); return; }
   if (!supabaseAdmin) { res.json({ sessions: [] }); return; }
 
@@ -239,10 +271,22 @@ router.get("/chat/sessions", async (req: Request, res: Response) => {
 // Fetch all messages for a specific session
 
 router.get("/chat/sessions/:id/messages", async (req: Request, res: Response) => {
-  const userId    = extractUserId(req);
+  const userId    = await extractUserId(req);
   const sessionId = req.params.id;
 
+  if (!userId) { res.status(401).json({ error: "Authentication required" }); return; }
   if (!supabaseAdmin) { res.json({ messages: [] }); return; }
+
+  // Ownership check: without this, any caller can read any user's messages
+  // by guessing/enumerating session ids (IDOR).
+  const { data: session } = await supabaseAdmin
+    .from("chat_sessions")
+    .select("id")
+    .eq("id", sessionId)
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  if (!session) { res.status(404).json({ error: "Session not found" }); return; }
 
   const { data, error } = await supabaseAdmin
     .from("chat_messages")
@@ -326,12 +370,14 @@ router.post("/bioscan/sync", async (req: Request, res: Response) => {
       res.status(400).json({ error: "plantIdentification.scientificName is required" });
       return;
     }
-    if (!location?.latitude || !location?.longitude) {
+    // typeof check instead of truthiness: latitude 0 (equator) and
+    // longitude 0 (prime meridian) are valid coordinates.
+    if (typeof location?.latitude !== "number" || typeof location?.longitude !== "number") {
       res.status(400).json({ error: "location.latitude and location.longitude are required" });
       return;
     }
 
-    const userId = extractUserId(req);
+    const userId = await extractUserId(req);
     const record = {
       id:         `bioscan_${Date.now()}`,
       userId,
